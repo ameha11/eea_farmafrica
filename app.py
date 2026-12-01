@@ -476,8 +476,9 @@ target = sum(targets.values())
 
 # ---------------------------------------------------------------- header
 st.title("Farm Africa HARNESS Baseline – Household Survey")
-st.caption(f"Live from Ona · last submission "
-           f"{pd.to_datetime(data['_submission_time'], utc=True).max().tz_convert(LOCAL_TZ):%d %b %Y %H:%M} (Ethiopia time) · "
+_last = pd.to_datetime(data['_submission_time'], utc=True).max().tz_convert(LOCAL_TZ)
+_last_txt = f"{_last:%d %b %Y}, {_last:%I:%M}".replace(", 0", ", ") + f" {_last:%p}"   # e.g. 01 Dec 2026, 2:34 PM
+st.caption(f"Live from Ona · last submission {_last_txt} (Ethiopia time) · "
            f"{len(hh)} households interviewed")
 
 k = st.columns(5)
