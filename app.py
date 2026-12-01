@@ -69,6 +69,7 @@ st.markdown(f"""
 </style>""", unsafe_allow_html=True)
 
 LANG = "English (en)"
+LOCAL_TZ = "Africa/Addis_Ababa"   # Ona stores submission times in UTC; show them in Ethiopian time
 
 
 def _ona_sources():
@@ -344,7 +345,8 @@ def prepare(raw, questions, choices):
             if codes:
                 dk_cols.append(d[name].isin(codes))
     d["n_dont_know"] = pd.concat(dk_cols, axis=1).sum(axis=1) if dk_cols else 0
-    sub = pd.to_datetime(d["_submission_time"], errors="coerce")
+    sub = (pd.to_datetime(d["_submission_time"], errors="coerce", utc=True)
+           .dt.tz_convert(LOCAL_TZ).dt.tz_localize(None))
     d["date"] = (pd.to_datetime(d["date_of_interviiew"], errors="coerce")
                  .fillna(pd.to_datetime(d["today"], errors="coerce")).fillna(sub).dt.date)
     return d
@@ -475,7 +477,7 @@ target = sum(targets.values())
 # ---------------------------------------------------------------- header
 st.title("Farm Africa HARNESS Baseline – Household Survey")
 st.caption(f"Live from Ona · last submission "
-           f"{pd.to_datetime(data['_submission_time']).max():%d %b %Y %H:%M} · "
+           f"{pd.to_datetime(data['_submission_time'], utc=True).max().tz_convert(LOCAL_TZ):%d %b %Y %H:%M} (Ethiopia time) · "
            f"{len(hh)} households interviewed")
 
 k = st.columns(5)
