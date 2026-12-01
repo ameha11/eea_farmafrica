@@ -426,11 +426,6 @@ except requests.HTTPError as e:
     st.error(f"Ona API error: {e}. Check the token, form ID and server in secrets.toml.")
     st.stop()
 
-for name, n, err in src_status:
-    if err:
-        st.warning(f"Could not read **{name}** from Ona ({err}). Its submissions are missing below. "
-                   "Check that source's token, form ID and server in secrets.toml.")
-
 if raw.empty:
     st.warning("No submissions yet.")
     st.stop()
@@ -445,10 +440,6 @@ st.sidebar.markdown(f"<h2 style='color:{FIELD};margin-bottom:0'>FARM AFRICA</h2>
 if st.sidebar.button("Refresh data from Ona"):
     st.cache_data.clear()
     st.rerun()
-if len(SOURCES) > 1:
-    kept = data["data_source"].value_counts()
-    st.sidebar.caption("Submissions by Ona source (after removing copies): " +
-                       " · ".join(f"{name}: {int(kept.get(name, 0))}" for name, _, _ in src_status))
 
 st.sidebar.header("Filters")
 dmin, dmax = data["date"].min(), data["date"].max()
@@ -605,6 +596,18 @@ with tabs["Fieldwork progress"]:
 # ---------------------------------------------------------------- data quality
 if SHOW_DQ:
   with tabs["Data quality"]:
+      # Ona sources: only the admin sees which account each submission came from
+      st.markdown("##### Ona sources")
+      kept = data["data_source"].value_counts()
+      st.dataframe(pd.DataFrame([{"Ona source": name, "Downloaded": n,
+                                  "Kept (copies removed)": int(kept.get(name, 0)),
+                                  "Status": "OK" if not err else f"Not read: {err}"}
+                                 for name, n, err in src_status]),
+                   hide_index=True, width="stretch")
+      for name, n, err in src_status:
+          if err:
+              st.warning(f"Could not read **{name}** from Ona. Its submissions are missing from every tab. "
+                         "Check that source's token, form ID and server in the secrets.")
       SHORT = 45      # minutes: flag interviews shorter than this
       dq = hh.copy()
       dur = dq["duration_min"].where(dq["duration_min"].between(0, 24 * 60))
