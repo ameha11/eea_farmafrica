@@ -4,10 +4,20 @@ Live data from the Ona API (api.ona.io).
 
 Setup (once):
   python -m pip install -r requirements.txt
-  .streamlit/secrets.toml next to this file:
-      ONA_SERVER  = "https://api.ona.io"
-      ONA_TOKEN   = "your_ona_api_token"
-      HH_FORM_ID  = "897306"
+  .streamlit/secrets.toml next to this file, one block per Ona account/form
+  (the Farm Africa form first; its labels are used):
+      [[ona_sources]]
+      name    = "Farm Africa Ona"
+      server  = "https://api.ona.io"
+      token   = "farm_africa_account_api_token"
+      form_id = "123456"
+
+      [[ona_sources]]
+      name    = "Ameha Ona (first weeks)"
+      server  = "https://api.ona.io"
+      token   = "your_ona_api_token"
+      form_id = "897306"
+  The old single-source keys (ONA_SERVER, ONA_TOKEN, HH_FORM_ID) still work.
 Run:
   python -m streamlit run app.py
 """
@@ -58,11 +68,41 @@ st.markdown(f"""
                              border-radius: 6px; padding: .7rem 1rem; }}
 </style>""", unsafe_allow_html=True)
 
-SERVER = st.secrets.get("ONA_SERVER", "https://api.ona.io").rstrip("/")
-TOKEN = st.secrets["ONA_TOKEN"]
-FORM_ID = str(st.secrets["HH_FORM_ID"])
-HEADERS = {"Authorization": f"Token {TOKEN}"}
 LANG = "English (en)"
+
+
+def _ona_sources():
+    """All Ona accounts/forms that hold HARNESS household submissions.
+
+    New style (several sources) in secrets.toml:
+        [[ona_sources]]
+        name    = "Farm Africa Ona"
+        server  = "https://api.ona.io"
+        token   = "..."
+        form_id = "..."
+        [[ona_sources]]
+        name    = "Ameha Ona (first weeks)"
+        ...
+    Old style (one source) still works: ONA_SERVER, ONA_TOKEN, HH_FORM_ID.
+    The first source listed is the one whose form gives the labels, so put the
+    current (Farm Africa) form first.
+    """
+    srcs = []
+    for s in st.secrets.get("ona_sources", []) or []:
+        srcs.append({"name": str(s.get("name", f"Source {len(srcs) + 1}")),
+                     "server": str(s.get("server", "https://api.ona.io")).rstrip("/"),
+                     "token": str(s["token"]), "form_id": str(s["form_id"])})
+    if not srcs:
+        srcs.append({"name": "Ona", "server": st.secrets.get("ONA_SERVER", "https://api.ona.io").rstrip("/"),
+                     "token": st.secrets["ONA_TOKEN"], "form_id": str(st.secrets["HH_FORM_ID"])})
+    return srcs
+
+
+SOURCES = _ona_sources()
+
+
+def _headers(src):
+    return {"Authorization": f"Token {src['token']}"}
 
 # ---------------------------------------------------------------- form facts
 MAIN_VARS = {
@@ -132,13 +172,12 @@ NEEDED = (list(BREAKDOWNS) + ["start", "end", "A1", "B8", "B9", "B10", "B12", "C
 
 
 # ---------------------------------------------------------------- data access
-@st.cache_data(ttl=600, show_spinner="Downloading submissions from Ona...")
-def fetch_submissions() -> pd.DataFrame:
+def _fetch_one(src) -> pd.DataFrame:
     rows, page, size = [], 1, 5000
     while True:
-        r = requests.get(f"{SERVER}/api/v1/data/{FORM_ID}",
+        r = requests.get(f"{src['server']}/api/v1/data/{src['form_id']}",
                          params={"page": page, "page_size": size},
-                         headers=HEADERS, timeout=180)
+                         headers=_headers(src), timeout=180)
         if r.status_code == 404 and page > 1:   # past the last page
             break
         r.raise_for_status()
@@ -147,7 +186,39 @@ def fetch_submissions() -> pd.DataFrame:
         if len(batch) < size:
             break
         page += 1
-    return pd.json_normalize(rows, max_level=0)
+    d = pd.json_normalize(rows, max_level=0)
+    d["data_source"] = src["name"]
+    return d
+
+
+@st.cache_data(ttl=600, show_spinner="Downloading submissions from Ona...")
+def fetch_submissions():
+    """Submissions from every Ona source, joined into one table.
+
+    A submission sent (or copied) to more than one account has the same instance
+    UUID, so it is kept once: the copy from the source listed first wins.
+    Returns the joined table and a per-source status list for the sidebar.
+    """
+    parts, status = [], []
+    for src in SOURCES:
+        try:
+            d = _fetch_one(src)
+            parts.append(d)
+            status.append((src["name"], len(d), None))
+        except requests.RequestException as e:
+            status.append((src["name"], 0, str(e)))
+    if not parts:
+        return pd.DataFrame(), status
+    raw = pd.concat(parts, ignore_index=True, sort=False)
+    key = next((k for k in ("_uuid", "meta/instanceID", "instanceID") if k in raw.columns), None)
+    if key:
+        uid = raw[key].astype("string").str.replace("uuid:", "", regex=False)
+        raw = raw[uid.isna() | ~uid.duplicated()]
+    # Ona's _id is only unique within one account, so keep it with the source
+    if "_id" in raw.columns:
+        raw["_id"] = raw["_id"].astype("string")
+    raw = raw.reset_index(drop=True)
+    return raw, status
 
 
 def _label(x):
@@ -159,9 +230,18 @@ def _label(x):
 @st.cache_data(ttl=3600)
 def fetch_form():
     """Question labels and choice labels from the form definition (pyxform JSON)."""
-    r = requests.get(f"{SERVER}/api/v1/forms/{FORM_ID}/form.json", headers=HEADERS, timeout=60)
-    r.raise_for_status()
-    js = r.json()
+    js, last_err = None, None
+    for src in SOURCES:          # first source that answers gives the labels
+        try:
+            r = requests.get(f"{src['server']}/api/v1/forms/{src['form_id']}/form.json",
+                             headers=_headers(src), timeout=60)
+            r.raise_for_status()
+            js = r.json()
+            break
+        except requests.RequestException as e:
+            last_err = e
+    if js is None:
+        raise requests.HTTPError(f"no form definition could be read ({last_err})")
     top_choices = {ln: {str(c["name"]): _label(c.get("label")) for c in items}
                    for ln, items in (js.get("choices") or {}).items()}
     questions, choices = {}, {}
@@ -340,11 +420,16 @@ def split_picker(key, extra=None):
 
 # ---------------------------------------------------------------- load
 try:
-    raw = fetch_submissions()
+    raw, src_status = fetch_submissions()
     questions, choices = fetch_form()
 except requests.HTTPError as e:
     st.error(f"Ona API error: {e}. Check the token, form ID and server in secrets.toml.")
     st.stop()
+
+for name, n, err in src_status:
+    if err:
+        st.warning(f"Could not read **{name}** from Ona ({err}). Its submissions are missing below. "
+                   "Check that source's token, form ID and server in secrets.toml.")
 
 if raw.empty:
     st.warning("No submissions yet.")
@@ -360,6 +445,10 @@ st.sidebar.markdown(f"<h2 style='color:{FIELD};margin-bottom:0'>FARM AFRICA</h2>
 if st.sidebar.button("Refresh data from Ona"):
     st.cache_data.clear()
     st.rerun()
+if len(SOURCES) > 1:
+    kept = data["data_source"].value_counts()
+    st.sidebar.caption("Submissions by Ona source (after removing copies): " +
+                       " · ".join(f"{name}: {int(kept.get(name, 0))}" for name, _, _ in src_status))
 
 st.sidebar.header("Filters")
 dmin, dmax = data["date"].min(), data["date"].max()
@@ -646,7 +735,7 @@ if SHOW_DQ:
       flags.loc[flags["skip_rate"] >= 85, "Issue"] += "Skip answer at almost every filter; "
       flags.loc[flags["n_dont_know"] >= 5, "Issue"] += "5+ 'don't know'; "
       flags = flags[flags["Issue"] != ""]
-      cols = [c for c in ["_id", "date", "woreda_lbl", "kebele_lbl", "enumerator_lbl", "hh_name", "dur", "Issue"]
+      cols = [c for c in ["_id", "data_source", "date", "woreda_lbl", "kebele_lbl", "enumerator_lbl", "hh_name", "dur", "Issue"]
               if c in flags]
       flags_out = flags[cols].rename(columns={"woreda_lbl": "Woreda", "kebele_lbl": "Kebele",
                                               "enumerator_lbl": "Enumerator", "dur": "Minutes"})
